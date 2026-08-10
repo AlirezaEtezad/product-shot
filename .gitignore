@@ -1,0 +1,6 @@
+models/
+input/
+output/
+*.pyc
+__pycache__/
+debug_*_cropped.png

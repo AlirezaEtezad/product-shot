@@ -29,18 +29,25 @@ from scipy import ndimage
 
 # --- Auto-locate an already-downloaded u2net.onnx so rembg doesn't try to
 # re-download it. Checks (in order): a --u2net-dir the user passes later,
-# the U2NET_HOME env var if already set, the script's own folder, and the
-# current working directory. rembg reads U2NET_HOME lazily (only when it
-# actually needs the model), so it's fine to set this before parsing args.
+# the U2NET_HOME env var if already set, then a "models/" subfolder and the
+# folder itself, for both the script's own location and the current working
+# directory. rembg reads U2NET_HOME lazily (only when it actually needs the
+# model), so it's fine to set this before parsing args.
 if not os.environ.get("U2NET_HOME"):
     _script_dir = Path(__file__).resolve().parent
-    for _candidate_dir in (_script_dir, Path.cwd()):
+    _search_dirs = (
+        _script_dir / "models",
+        _script_dir,
+        Path.cwd() / "models",
+        Path.cwd(),
+    )
+    for _candidate_dir in _search_dirs:
         if (_candidate_dir / "u2net.onnx").is_file():
             os.environ["U2NET_HOME"] = str(_candidate_dir)
             break
 
 try:
-    from rembg import remove as rembg_remove
+    from rembg import remove as rembg_remove, new_session as rembg_new_session
     REMBG_AVAILABLE = True
 except Exception:
     REMBG_AVAILABLE = False
@@ -131,16 +138,34 @@ def unpremultiply_alpha(img: Image.Image) -> Image.Image:
     return Image.fromarray(arr.astype(np.uint8), "RGBA")
 
 
-def remove_background(img: Image.Image, method: str = "auto") -> Image.Image:
+_rembg_sessions = {}  # cache: model name -> session, so we don't reload per-image in a batch
+
+
+def get_rembg_session(model_name: str):
+    if model_name not in _rembg_sessions:
+        _rembg_sessions[model_name] = rembg_new_session(model_name)
+    return _rembg_sessions[model_name]
+
+
+def remove_background(img: Image.Image, method: str = "auto", model: str = "u2net") -> Image.Image:
     """Remove background. method: 'auto' (rembg if available, else flood-fill
     fallback), 'rembg' (force, errors if unavailable), or 'flood' (force
-    the corner flood-fill fallback)."""
+    the corner flood-fill fallback).
+
+    model: which rembg model to use ('u2net' default, or 'isnet-general-use').
+    Different photos suit different models -- u2net tends to do better on
+    graphic overlays sitting close to the product, isnet-general-use can
+    pick up thin/reflective details (like a chrome leg nearly matching a
+    white background) that u2net completely misses. There's no universally
+    better choice; if a specific detail keeps vanishing, try the other one
+    for that photo."""
     if method == "flood":
         return remove_background_flood_fill(img)
 
     if method == "rembg" or method == "auto":
         if REMBG_AVAILABLE:
-            result = rembg_remove(img).convert("RGBA")
+            session = get_rembg_session(model)
+            result = rembg_remove(img, session=session).convert("RGBA")
             return unpremultiply_alpha(result)
         elif method == "rembg":
             sys.exit(
@@ -419,7 +444,7 @@ def build_composite(args) -> Image.Image:
 
     if args.force_remove_bg or not has_transparency(product):
         detected_bg = sample_bg_color(product)
-        product = remove_background(product, method=args.bg_removal)
+        product = remove_background(product, method=args.bg_removal, model=args.bg_model)
         product = defringe_edges(product, bg_color=detected_bg)
         if args.harden_alpha:
             product = harden_alpha(product, threshold=args.alpha_threshold)
@@ -527,14 +552,23 @@ def parse_args():
     p.add_argument("--force-remove-bg", action="store_true",
                     help="Force background removal even if image already has transparency.")
     p.add_argument("--u2net-dir", default=None,
-                    help="Folder containing an already-downloaded u2net.onnx, so rembg uses it "
-                         "instead of re-downloading. Usually not needed -- the script auto-detects "
-                         "u2net.onnx if it's sitting next to this script or in the current folder.")
+                    help="Folder containing already-downloaded model file(s) -- despite the name "
+                         "(inherited from rembg's env var), this is the shared directory for ALL "
+                         "rembg models, both u2net.onnx and isnet-general-use.onnx. Usually not "
+                         "needed -- the script auto-detects it in a 'models/' subfolder or "
+                         "directly next to this script (or the current folder).")
     p.add_argument("--bg-removal", choices=["auto", "rembg", "flood"], default="auto",
                     help="Background removal method. 'auto' uses rembg if installed, else falls "
                          "back to a simple corner-based remover. 'rembg' forces rembg (errors if "
                          "not installed). 'flood' forces the simple corner-based remover (good for "
                          "plain/white studio photos, no extra install needed). Default: auto.")
+    p.add_argument("--bg-model", choices=["u2net", "isnet-general-use"], default="u2net",
+                    help="Which rembg AI model to use. 'u2net' (default) is faster and usually "
+                         "fine. 'isnet-general-use' can pick up thin/reflective details -- e.g. a "
+                         "shiny chrome chair leg nearly matching a white background -- that u2net "
+                         "sometimes drops entirely. If a specific part keeps vanishing from your "
+                         "output, try switching this for that photo. Downloads its own ~179MB "
+                         "model file on first use (same auto-detection/models/ folder as u2net).")
     p.add_argument("--harden-alpha", dest="harden_alpha", action="store_true",
                     default=False,
                     help="Binarize the cutout mask (every pixel fully kept or fully dropped, "
